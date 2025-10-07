@@ -50,19 +50,19 @@ try {
 
     function formatNumber($value, $roundToWhole = false)
     {
-        $floatValue = (float)$value;
+        $floatValue = (float) $value;
         if ($roundToWhole) {
             // Round to nearest whole number based on tenths digit
             $tenths = floor($floatValue * 10) % 10;
             if ($tenths >= 5) {
-                return (string)ceil($floatValue); // Round up
+                return (string) ceil($floatValue); // Round up
             } else {
-                return (string)floor($floatValue); // Round down
+                return (string) floor($floatValue); // Round down
             }
         }
         // For non-whole number cases, format to 2 decimal places if not a whole number
         if (floor($floatValue) == $floatValue) {
-            return (string)(int)$floatValue; // No decimals for whole numbers
+            return (string) (int) $floatValue; // No decimals for whole numbers
         }
         return number_format($floatValue, 2, '.', '');
     }
@@ -75,8 +75,9 @@ try {
             return false;
         }
 
-        $id = (int)$id;
-        if ($id <= 0) return false;
+        $id = (int) $id;
+        if ($id <= 0)
+            return false;
         $idColumn = ($table === 'UserAccounts') ? 'UserID' : 'EmployeeID';
         $stmt = $conn->prepare("SELECT 1 FROM `$table` WHERE $idColumn = ? LIMIT 1");
         if (!$stmt) {
@@ -94,7 +95,8 @@ try {
     function getEmployeeNameById($conn, $employeeId)
     {
         $stmt = $conn->prepare("SELECT EmployeeName FROM Employees WHERE EmployeeID = ?");
-        if (!$stmt) return "Unknown";
+        if (!$stmt)
+            return "Unknown";
         $stmt->bind_param("i", $employeeId);
         $stmt->execute();
         $result = $stmt->get_result();
@@ -156,134 +158,144 @@ try {
         return $allowances;
     }
 
-    function getContributions($conn, $employeeId, &$cache, $payroll_cut, $periodBasicPay, $userId, $periodStart, $periodEnd)
+    function calculatePeriodBasicPay($conn, $employeeId, $start_date, $end_date, $hourlyMinWage)
     {
-        $cacheKey = "contributions_{$employeeId}_{$payroll_cut}";
+        // From getPhilHealth logic, but return basicPay
+        $transpoStmt = $conn->prepare("SELECT Amount FROM Allowances WHERE EmployeeID = ? AND Description = 'Transportation' LIMIT 1");
+        $transpoStmt->bind_param("i", $employeeId);
+        $transpoStmt->execute();
+        $transpoResult = $transpoStmt->get_result();
+        $transpoDaily = $transpoResult->num_rows > 0 ? floatval($transpoResult->fetch_assoc()['Amount']) : 0.00;
+        $transpoStmt->close();
+
+        $stmt = $conn->prepare("SELECT SUM(TotalHours) as total_hours, COUNT(DISTINCT Date) as days_worked
+                            FROM Attendance WHERE EmployeeID = ? AND Date BETWEEN ? AND ? 
+                            AND TotalHours > 0 AND TimeIn IS NOT NULL AND TimeOut IS NOT NULL");
+        $stmt->bind_param("iss", $employeeId, $start_date, $end_date);
+        $stmt->execute();
+        $row = $stmt->get_result()->fetch_assoc();
+        $totalHours = $row['total_hours'] ?? 0;
+        $daysWorked = $row['days_worked'] ?? 0;
+        $stmt->close();
+
+        if ($totalHours <= 0 || $daysWorked <= 0)
+            return 0.00;
+
+        $adjustedHours = $totalHours - $daysWorked;
+        if ($adjustedHours < 0)
+            $adjustedHours = 0;
+
+        $basicPay = $hourlyMinWage * $adjustedHours;
+        if ($basicPay <= 0)
+            return 0.00;
+
+        $estimatedDays = $adjustedHours / 8;
+        $basicPay -= ($transpoDaily * $estimatedDays);
+        if ($basicPay < 0)
+            $basicPay = 0;
+
+        return $basicPay;
+    }
+
+    function getContributions($conn, $employeeId, $user_id, &$cache, $payroll_cut, $periodStart, $periodEnd)
+    {
+        $cacheKey = "contributions_{$employeeId}_{$payroll_cut}_{$periodStart}_{$periodEnd}";
         if (isset($cache['contributions'][$cacheKey])) {
             return $cache['contributions'][$cacheKey];
         }
 
-        $data = [];
-        if ($payroll_cut === 'second') {
-            // Fetch loans for 2nd cutoff
-            $stmt = $conn->prepare("
-            SELECT LoanID AS ID, LoanKey AS ContributionType, LoanType, Amount
-            FROM Loans
-            WHERE EmployeeID = ?
-        ");
-            $stmt->bind_param("i", $employeeId);
-            $stmt->execute();
-            $result = $stmt->get_result();
-            while ($row = $result->fetch_assoc()) {
-                $data[] = [
-                    'ID' => $row['ID'],
-                    'ContributionType' => $row['ContributionType'] . ' ' . $row['LoanType'],
-                    'Amount' => formatNumber($row['Amount']),
-                    'Balance' => '0.00'
-                ];
-            }
-            $stmt->close();
-        } else {
-            // Fetch saved contributions for 1st cutoff
-            $stmt = $conn->prepare("
-            SELECT ContributionID AS ID, ContributionType, Amount
-            FROM Contributions
-            WHERE EmployeeID = ?
-        ");
-            $stmt->bind_param("i", $employeeId);
-            $stmt->execute();
-            $result = $stmt->get_result();
-            while ($row = $result->fetch_assoc()) {
-                $data[] = [
-                    'ID' => $row['ID'],
-                    'ContributionType' => $row['ContributionType'],
-                    'Amount' => formatNumber($row['Amount']),
-                    'Balance' => '0.00'
-                ];
-            }
-            $stmt->close();
-        }
-
-        // Compute contributions
-        $sss = getSSSContribution($conn, $periodBasicPay);
-        $pagibig = getPagIbigContribution($conn, $employeeId, $periodBasicPay);
-        $philhealth = getPhilHealthContribution($conn, $employeeId, $periodBasicPay);
-
-        // Get employee branch + wage
         $stmt = $conn->prepare("
-        SELECT e.BranchID, p.HourlyMinimumWage
-        FROM Employees e
-        JOIN Positions p ON e.PositionID = p.PositionID
-        WHERE e.EmployeeID = ?
-    ");
-        $stmt->bind_param("i", $employeeId);
+            SELECT ID, ContributionType, Amount, Balance
+            FROM Contributions
+            WHERE EmployeeID = ? AND PayrollCut = ? AND PeriodStart = ? AND PeriodEnd = ?
+        ");
+        $stmt->bind_param("isss", $employeeId, $payroll_cut, $periodStart, $periodEnd);
         $stmt->execute();
-        $empRow = $stmt->get_result()->fetch_assoc();
+        $result = $stmt->get_result();
+        $data = [];
+        while ($row = $result->fetch_assoc()) {
+            $data[] = [
+                'ID' => $row['ID'],
+                'ContributionType' => $row['ContributionType'],
+                'Amount' => formatNumber($row['Amount']),
+                'Balance' => formatNumber($row['Balance'])
+            ];
+        }
         $stmt->close();
 
-        $branchId = $empRow['BranchID'] ?? 0;
-        $hourlyMinWage = $empRow['HourlyMinimumWage'] ?? 0;
-
-        // Insert/Update contributions
-        $contributions = [
-            ["SSS", $sss],
-            ["PhilHealth", $philhealth],
-            ["Pag-Ibig", $pagibig],
-        ];
-
-        $stmt = $conn->prepare("
-        INSERT INTO contributions (EmployeeID, BranchID, HourlyMinWage, ContributionType, Amount, UserId, PayrollCut, PeriodStart, PeriodEnd)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE 
-            BranchID = VALUES(BranchID),
-            HourlyMinWage = VALUES(HourlyMinWage),
-            Amount = VALUES(Amount),
-            UserId = VALUES(UserId)
-    ");
-
-        foreach ($contributions as [$type, $amount]) {
-            $stmt->bind_param(
-                "iisdissss",
-                $employeeId,
-                $branchId,
-                $hourlyMinWage,
-                $type,
-                $amount,
-                $userId,
-                $payroll_cut,
-                $periodStart,
-                $periodEnd
-            );
+        if (empty($data)) {
+            // Get employee branch + wage
+            $stmt = $conn->prepare("
+                SELECT e.BranchID, p.HourlyMinimumWage
+                FROM Employees e
+                JOIN Positions p ON e.PositionID = p.PositionID
+                WHERE e.EmployeeID = ?
+            ");
+            $stmt->bind_param("i", $employeeId);
             $stmt->execute();
+            $empRow = $stmt->get_result()->fetch_assoc();
+            $stmt->close();
 
-            $data[] = [
-                'ID' => $type . '_' . $employeeId,
-                'ContributionType' => $type,
-                'Amount' => formatNumber($amount),
-                'Balance' => '0.00'
+            $branchId = $empRow['BranchID'] ?? 0;
+            $hourlyMinWage = $empRow['HourlyMinimumWage'] ?? 0;
+
+            // Calculate periodBasicPay
+            $periodBasicPay = calculatePeriodBasicPay($conn, $employeeId, $periodStart, $periodEnd, $hourlyMinWage);
+
+            // Compute contributions
+            $sss = getSSSContribution($conn, $periodBasicPay);
+            $pagibig = getPagIbigContribution($conn, $employeeId, $periodBasicPay);
+            $philhealth = getPhilHealthContribution($conn, $employeeId, $periodStart, $periodEnd);
+
+            // Insert/Update contributions
+            $contributions = [
+                ["SSS", $sss],
+                ["PhilHealth", $philhealth],
+                ["Pag-Ibig", $pagibig],
             ];
 
-            // foreach ($contribs as $ctype => $amount) {
-            //     $amt = number_format($amount, 2, '.', '');
-            //     $stmt->bind_param("iiisdi", $employeeId, $branchId, $hourlyMinWage, $ctype, $amt, $userId);
-            //     $stmt->execute();
+            $stmt = $conn->prepare("
+                INSERT INTO contributions (EmployeeID, BranchID, HourlyMinWage, ContributionType, Amount, UserId, PayrollCut, PeriodStart, PeriodEnd)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON DUPLICATE KEY UPDATE 
+                    BranchID = VALUES(BranchID),
+                    HourlyMinWage = VALUES(HourlyMinWage),
+                    Amount = VALUES(Amount),
+                    UserId = VALUES(UserId)
+            ");
 
-            //     $data[] = [
-            //         'ID' => $ctype . '_' . $employeeId,
-            //         'ContributionType' => $ctype,
-            //         'Amount' => formatNumber($amt),
-            //         'Balance' => '0.00'
-            //     ];
+            foreach ($contributions as [$type, $amount]) {
+                $stmt->bind_param(
+                    "iiddissss",
+                    $employeeId,
+                    $branchId,
+                    $hourlyMinWage,
+                    $type,
+                    $amount,
+                    $user_id,
+                    $payroll_cut,
+                    $periodStart,
+                    $periodEnd
+                );
+                $stmt->execute();
+
+                $data[] = [
+                    'ID' => $type . '_' . $employeeId,
+                    'ContributionType' => $type,
+                    'Amount' => formatNumber($amount),
+                    'Balance' => '0.00'
+                ];
+            }
+            $stmt->close();
         }
-        $stmt->close();
 
         $cache['contributions'][$cacheKey] = $data;
         return $data;
     }
 
-
     function getPhilHealthContribution($conn, $employeeId, $periodStart = null, $periodEnd = null)
     {
+        //  $lastPayrollDate = setPeriod();
         try {
             if (!recordExists($conn, "Employees", $employeeId)) {
                 throw new Exception("Invalid EmployeeID: $employeeId does not exist");
@@ -386,12 +398,13 @@ try {
             $assessedSalary = min(max($monthlyBasicPay, 10000), 100000);
             $totalContriAmount = $assessedSalary * 0.05;
             $employeeShare = $totalContriAmount / 2;
-            return number_format((float)$employeeShare, 2, '.', '');
+            return number_format((float) $employeeShare, 2, '.', '');
         } catch (Exception $e) {
             error_log("Error calculating PhilHealth contribution for employee ID $employeeId: " . $e->getMessage());
             return number_format(0.00, 2, '.', '');
         }
     }
+
 
     function getSSSContribution($conn, $periodBasicPay)
     {
@@ -742,8 +755,8 @@ try {
                 'TimeOut' => $row['TimeOut'],
                 'TimeInStatus' => $lateMinutes > 0 ? 'Late' : 'On-Time',
                 'HoursWorked' => formatNumber($row['HoursWorked']),
-                'LateMinutes' => (int)$lateMinutes,
-                'UndertimeMinutes' => (int)$undertimeMinutes
+                'LateMinutes' => (int) $lateMinutes,
+                'UndertimeMinutes' => (int) $undertimeMinutes
             ];
         }
         $stmt->close();
@@ -834,7 +847,7 @@ try {
                 $expectedDays++;
             }
         }
-        $absentDays = (float)$employeeData['AbsentDays'];
+        $absentDays = (float) $employeeData['AbsentDays'];
         $leaveDays = 0;
         if (is_array($employeeData['LeaveData'])) {
             foreach ($employeeData['LeaveData'] as $leave) {
@@ -845,7 +858,7 @@ try {
                     ($leaveEnd >= $start && $leaveEnd <= $end) ||
                     ($leaveStart <= $start && $leaveEnd >= $end)
                 ) {
-                    $leaveDays += (float)($leave['UsedLeaveCredits'] ?? 0);
+                    $leaveDays += (float) ($leave['UsedLeaveCredits'] ?? 0);
                 }
             }
         }
@@ -856,10 +869,10 @@ try {
         $daysPresent = max(0, $expectedDays - $absentDays - $leaveDays - $holidayDays);
 
         // Calculate Rates
-        $hourlyMinimumWage = (float)$employeeData['HourlyMinimumWage'];
+        $hourlyMinimumWage = (float) $employeeData['HourlyMinimumWage'];
         $dailyRate = $hourlyMinimumWage * 8;
         $hourlyRate = $hourlyMinimumWage;
-        $absentDeduction = $dailyRate * (float)$employeeData['AbsentDays'];
+        $absentDeduction = $dailyRate * (float) $employeeData['AbsentDays'];
         $payroll['DailyRate'] = formatNumber($dailyRate, true);
         $payroll['BasicRate'] = formatNumber($dailyRate, true);
         $payroll['HourlyRate'] = formatNumber($hourlyRate, true);
@@ -879,7 +892,7 @@ try {
         $allowancesData = [];
         $transportAllowance = 0;
         foreach ($employeeData['AllowancesData'] as $allowance) {
-            $amount = (float)$allowance['Amount'];
+            $amount = (float) $allowance['Amount'];
             if ($allowance['Description'] === 'Transportation') {
                 $transportAllowance = $amount;
             }
@@ -895,14 +908,6 @@ try {
         $minTranspo = ($dailyRate + $transportAllowance) / 8;
         $basicPay = $dailyRateAmount + $transportAllowanceAmount;
         $leavePay = $dailyRate * $leaveDays;
-
-        function computeBasicPay($dailyRateAmount, $transportAllowanceAmount)
-        {
-            $dailyRateAmt = $dailyRateAmount;
-            $transportAllowanceAmt = $transportAllowanceAmount;
-            $_basicPay = $dailyRateAmt + $transportAllowanceAmt;
-            return $_basicPay;
-        }
 
         $payroll['BasicPay'] = formatNumber($basicPay, true);
         $payroll['LeavePay'] = formatNumber($leavePay, true);
@@ -1052,8 +1057,8 @@ try {
         $holidayPay = 0;
 
         // Ensure required variables are defined
-        $hourlyRate = isset($hourlyRate) ? (float)$hourlyRate : 0;
-        $dailyRate = isset($dailyRate) ? (float)$dailyRate : 0;
+        $hourlyRate = isset($hourlyRate) ? (float) $hourlyRate : 0;
+        $dailyRate = isset($dailyRate) ? (float) $dailyRate : 0;
         $holidays = isset($holidays) && is_array($holidays) ? $holidays : [];
         $leaves = isset($leaves) && is_array($leaves) ? $leaves : [];
         $attendance = isset($attendance) && is_array($attendance) ? $attendance : [];
@@ -1075,11 +1080,13 @@ try {
         foreach ($holidays as $holiday) {
             $holidayDate = isset($holiday['Date']) ? $holiday['Date'] : null;
             $holidayType = isset($holiday['HolidayType']) ? $holiday['HolidayType'] : null;
-            if (!$holidayDate || !$holidayType) continue;
+            if (!$holidayDate || !$holidayType)
+                continue;
 
             try {
                 $holidayDt = new DateTime($holidayDate);
-                if ($holidayDt < $start || $holidayDt > $end) continue;
+                if ($holidayDt < $start || $holidayDt > $end)
+                    continue;
             } catch (Exception $e) {
                 error_log("Invalid holiday date format for holiday: " . json_encode($holiday));
                 continue;
@@ -1098,8 +1105,8 @@ try {
             $att = reset($att);
 
             if ($holidayType === 'Special Non-Working Holiday') {
-                if ($att && isset($att['HoursWorked']) && (float)$att['HoursWorked'] > 0) {
-                    $hoursWorked = min((float)$att['HoursWorked'], 8);
+                if ($att && isset($att['HoursWorked']) && (float) $att['HoursWorked'] > 0) {
+                    $hoursWorked = min((float) $att['HoursWorked'], 8);
                     $specialHolidayHours += $hoursWorked;
                     $specialHolidayAmount += $hourlyRate * 1.30 * $hoursWorked;
                     $holidayPay += $hourlyRate * 1.30 * $hoursWorked;
@@ -1109,14 +1116,14 @@ try {
                     return isset($ot['Date']) && $ot['Date'] === $holidayDate;
                 });
                 foreach ($otOnDate as $ot) {
-                    $hours = isset($ot['Hours']) ? (float)$ot['Hours'] : 0;
+                    $hours = isset($ot['Hours']) ? (float) $ot['Hours'] : 0;
                     $specialOtHours += $hours;
                     $specialOtAmount += $hourlyRate * 1.30 * $hours;
                     $holidayPay += $hourlyRate * 1.30 * $hours;
                 }
             } elseif ($holidayType === 'Legal Holiday') {
-                if ($att && isset($att['HoursWorked']) && (float)$att['HoursWorked'] > 0) {
-                    $hoursWorked = min((float)$att['HoursWorked'], 8);
+                if ($att && isset($att['HoursWorked']) && (float) $att['HoursWorked'] > 0) {
+                    $hoursWorked = min((float) $att['HoursWorked'], 8);
                     $regularHolidayHours += $hoursWorked;
                     $regularHolidayAmount += $hourlyRate * 2.00 * $hoursWorked;
                     $holidayPay += $hourlyRate * 2.00 * $hoursWorked;
@@ -1130,7 +1137,7 @@ try {
                     return isset($ot['Date']) && $ot['Date'] === $holidayDate;
                 });
                 foreach ($otOnDate as $ot) {
-                    $hours = isset($ot['Hours']) ? (float)$ot['Hours'] : 0;
+                    $hours = isset($ot['Hours']) ? (float) $ot['Hours'] : 0;
                     $regularOtHours += $hours;
                     $regularOtAmount += $hourlyRate * 2.00 * $hours;
                     $holidayPay += $hourlyRate * 2.00 * $hours;
@@ -1160,7 +1167,7 @@ try {
                 return $h['Date'] === $att['Date'];
             });
             if ($isSunday && empty($isHoliday)) {
-                $hoursWorked = (float)($att['HoursWorked'] ?? 0);
+                $hoursWorked = (float) ($att['HoursWorked'] ?? 0);
                 if ($hoursWorked > 0) {
                     $regularSundayHours = min($hoursWorked, 8);
                     $sundayHours += $regularSundayHours;
@@ -1176,8 +1183,8 @@ try {
                 return $h['Date'] === $ot['Date'];
             });
             if ($isSunday && empty($isHoliday)) {
-                $sundayOtHours += (float)$ot['Hours'];
-                $sundayOtAmount += $hourlyRate * 1.30 * (float)$ot['Hours'];
+                $sundayOtHours += (float) $ot['Hours'];
+                $sundayOtAmount += $hourlyRate * 1.30 * (float) $ot['Hours'];
             }
         }
         $sundayPayTotal = $sundayAmount + $sundayOtAmount;
@@ -1190,20 +1197,22 @@ try {
         // Calculate Deductions
         $payroll['LateMinutes'] = array_sum(array_map(function ($a) use ($start, $end) {
             $attDate = new DateTime($a['Date']);
-            if ($attDate < $start || $attDate > $end) return 0;
-            return (int)($a['LateMinutes'] ?? 0);
+            if ($attDate < $start || $attDate > $end)
+                return 0;
+            return (int) ($a['LateMinutes'] ?? 0);
         }, $attendance));
         $payroll['UndertimeMinutes'] = array_sum(array_map(function ($a) use ($start, $end) {
             $attDate = new DateTime($a['Date']);
-            if ($attDate < $start || $attDate > $end) return 0;
-            return (int)($a['UndertimeMinutes'] ?? 0);
+            if ($attDate < $start || $attDate > $end)
+                return 0;
+            return (int) ($a['UndertimeMinutes'] ?? 0);
         }, $attendance));
         $totalLateMinutes = $payroll['LateMinutes'] + $payroll['UndertimeMinutes'];
         $payroll['LateDeduction'] = formatNumber(($minTranspo / 60) * $totalLateMinutes, true);
 
         // Contributions
         $contributionsSum = is_array($employeeData['ContributionsData']) ? array_sum(array_map(function ($c) {
-            return is_numeric($c['Amount']) ? (float)$c['Amount'] : 0;
+            return is_numeric($c['Amount']) ? (float) $c['Amount'] : 0;
         }, $employeeData['ContributionsData'])) : 0;
 
         // Earnings Data for Table
@@ -1235,33 +1244,32 @@ try {
 
         // Calculate Total Earnings (Gross Pay)
         $payroll['TotalEarnings'] = formatNumber(
-            (float)$payroll['BasicPay'] +
-                (float)$payroll['OvertimePay']['Total'] +
-                (float)$payroll['HolidayPay']['Total'] +
-                (float)$payroll['SundayPay']['Total'] +
-                (float)$payroll['LeavePay'],
+            (float) $payroll['BasicPay'] +
+                (float) $payroll['OvertimePay']['Total'] +
+                (float) $payroll['HolidayPay']['Total'] +
+                (float) $payroll['SundayPay']['Total'] +
+                (float) $payroll['LeavePay'],
             true
         );
 
         // Calculate Total Deductions
         $payroll['TotalDeductions'] = formatNumber(
-            (float)$payroll['LateDeduction'] +
+            (float) $payroll['LateDeduction'] +
                 $contributionsSum +
-                (float)$payroll['AbsentDeduction'],
+                (float) $payroll['AbsentDeduction'],
             true
         );
 
         // Calculate Net Pay
-        $payroll['TotalDeductions'] = formatNumber(
-            (float)$payroll['LateDeduction'] +
-                $contributionsSum +
-                (float)$payroll['AbsentDeduction'],
+        $payroll['NetPay'] = formatNumber(
+            (float) $payroll['TotalEarnings'] -
+                (float) $payroll['TotalDeductions'],
             true
         );
 
         // Additional Payroll Data
-        $payroll['LateMinutes'] = (int)$payroll['LateMinutes'];
-        $payroll['UndertimeMinutes'] = (int)$payroll['UndertimeMinutes'];
+        $payroll['LateMinutes'] = (int) $payroll['LateMinutes'];
+        $payroll['UndertimeMinutes'] = (int) $payroll['UndertimeMinutes'];
         $payroll['AbsentDays'] = $absentDays;
 
         error_log("EmployeeID $employeeId: Final Payroll=" . json_encode($payroll));
@@ -1288,10 +1296,10 @@ try {
         }
 
         if (isset($_GET['action']) && $_GET['action'] === 'fetch_payroll_history') {
-            $user_id = isset($_GET['user_id']) ? (int)$_GET['user_id'] : null;
+            $user_id = isset($_GET['user_id']) ? (int) $_GET['user_id'] : null;
             $role = isset($_GET['role']) ? $conn->real_escape_string($_GET['role']) : null;
-            $page = isset($_GET['page']) ? (int)$_GET['page'] : 0;
-            $limit = isset($_GET['limit']) ? (int)$_GET['limit'] : 20;
+            $page = isset($_GET['page']) ? (int) $_GET['page'] : 0;
+            $limit = isset($_GET['limit']) ? (int) $_GET['limit'] : 20;
             $offset = $page * $limit;
 
             error_log("fetch_payroll_history called with: user_id=$user_id, role=$role, page=$page, limit=$limit, offset=$offset");
@@ -1316,7 +1324,8 @@ try {
             $allowedBranches = [];
             if ($role === 'Payroll Staff') {
                 $branchStmt = $conn->prepare("SELECT BranchID FROM UserBranches WHERE UserID = ?");
-                if (!$branchStmt) throw new Exception("Prepare failed for branch query: " . $conn->error);
+                if (!$branchStmt)
+                    throw new Exception("Prepare failed for branch query: " . $conn->error);
                 $branchStmt->bind_param("i", $user_id);
                 $branchStmt->execute();
                 $branchResult = $branchStmt->get_result();
@@ -1435,12 +1444,12 @@ try {
             ]);
             exit;
         }
-        $user_id = isset($_GET['user_id']) ? (int)$_GET['user_id'] : null;
+        $user_id = isset($_GET['user_id']) ? (int) $_GET['user_id'] : null;
         $role = isset($_GET['role']) ? $_GET['role'] : null;
-        $page = isset($_GET['page']) ? (int)$_GET['page'] : 0;
-        $limit = isset($_GET['limit']) ? (int)$_GET['limit'] : 10;
+        $page = isset($_GET['page']) ? (int) $_GET['page'] : 0;
+        $limit = isset($_GET['limit']) ? (int) $_GET['limit'] : 10;
         $offset = $page * $limit;
-        $branch_id = isset($_GET['branch_id']) ? (int)$_GET['branch_id'] : null;
+        $branch_id = isset($_GET['branch_id']) ? (int) $_GET['branch_id'] : null;
         $start_date = isset($_GET['start_date']) ? $_GET['start_date'] : null;
         $end_date = isset($_GET['end_date']) ? $_GET['end_date'] : null;
         $payroll_cut = isset($_GET['payroll_cut']) ? $_GET['payroll_cut'] : null;
@@ -1467,7 +1476,8 @@ try {
 
         if ($role === 'Payroll Staff') {
             $branchStmt = $conn->prepare("SELECT BranchID FROM UserBranches WHERE UserID = ?");
-            if (!$branchStmt) throw new Exception("Prepare failed for branch query: " . $conn->error);
+            if (!$branchStmt)
+                throw new Exception("Prepare failed for branch query: " . $conn->error);
             $branchStmt->bind_param("i", $user_id);
             $branchStmt->execute();
             $branchResult = $branchStmt->get_result();
@@ -1568,7 +1578,8 @@ try {
             $types .= "ii";
 
             $stmt = $conn->prepare($sql);
-            if (!$stmt) throw new Exception("Prepare failed for main query: " . $conn->error);
+            if (!$stmt)
+                throw new Exception("Prepare failed for main query: " . $conn->error);
             $stmt->bind_param($types, ...$params);
             $stmt->execute();
             $result = $stmt->get_result();
@@ -1583,11 +1594,11 @@ try {
                     'BranchID' => $row['BranchID'],
                     'BranchName' => $row['BranchName'],
                     'HourlyMinimumWage' => formatNumber($row['HourlyMinimumWage']),
-                    'LateMinutes' => (int)$row['LateMinutes'],
-                    'UndertimeMinutes' => (int)$row['UndertimeMinutes'],
+                    'LateMinutes' => (int) $row['LateMinutes'],
+                    'UndertimeMinutes' => (int) $row['UndertimeMinutes'],
                     'HoursWorked' => formatNumber($row['HoursWorked']),
                     'AllowancesData' => getAllowances($conn, $employeeId, $cache),
-                    'ContributionsData' => getContributions($conn, $employeeId, $cache, $payroll_cut),
+                    'ContributionsData' => getContributions($conn, $employeeId, $user_id, $cache, $payroll_cut, $start_date, $end_date),
                     'CashAdvancesData' => getCashAdvances($conn, $employeeId, $cache, $start_date, $end_date),
                     'OvertimeData' => getOvertime($conn, $employeeId, $start_date, $end_date, $cache),
                     'HolidayData' => $holidays,
@@ -1599,7 +1610,8 @@ try {
             $stmt->close();
 
             $countStmt = $conn->prepare($countSql);
-            if (!$countStmt) throw new Exception("Prepare failed for count query: " . $conn->error);
+            if (!$countStmt)
+                throw new Exception("Prepare failed for count query: " . $conn->error);
             $countParams = array_slice($params, 0, count($params) - 2);
             $countTypes = substr($types, 0, strlen($types) - 2);
             $countStmt->bind_param($countTypes, ...$countParams);
@@ -1685,7 +1697,8 @@ try {
             $types .= "ii";
 
             $stmt = $conn->prepare($sql);
-            if (!$stmt) throw new Exception("Prepare failed for main query: " . $conn->error);
+            if (!$stmt)
+                throw new Exception("Prepare failed for main query: " . $conn->error);
             if (!empty($params)) {
                 $stmt->bind_param($types, ...$params);
             }
@@ -1702,11 +1715,11 @@ try {
                     'BranchID' => $row['BranchID'],
                     'BranchName' => $row['BranchName'],
                     'HourlyMinimumWage' => formatNumber($row['HourlyMinimumWage']),
-                    'LateMinutes' => (int)$row['LateMinutes'],
-                    'UndertimeMinutes' => (int)$row['UndertimeMinutes'],
+                    'LateMinutes' => (int) $row['LateMinutes'],
+                    'UndertimeMinutes' => (int) $row['UndertimeMinutes'],
                     'HoursWorked' => formatNumber($row['HoursWorked']),
                     'AllowancesData' => getAllowances($conn, $employeeId, $cache),
-                    'ContributionsData' => getContributions($conn, $employeeId, $cache, $payroll_cut),
+                    'ContributionsData' => getContributions($conn, $employeeId, $user_id, $cache, $payroll_cut, $start_date, $end_date),
                     'CashAdvancesData' => getCashAdvances($conn, $employeeId, $cache, $start_date, $end_date),
                     'OvertimeData' => getOvertime($conn, $employeeId, $start_date, $end_date, $cache),
                     'HolidayData' => $holidays,
@@ -1718,7 +1731,8 @@ try {
             $stmt->close();
 
             $countStmt = $conn->prepare($countSql);
-            if (!$countStmt) throw new Exception("Prepare failed for count query: " . $conn->error);
+            if (!$countStmt)
+                throw new Exception("Prepare failed for count query: " . $conn->error);
             $countParams = array_slice($params, 0, count($params) - 2);
             $countTypes = substr($types, 0, strlen($types) - 2);
             if (!empty($countParams)) {
@@ -1742,6 +1756,7 @@ try {
             "limit" => $limit
         ]);
     } elseif ($method == "POST") {
+        error_log("POST request received with action: " . ($action ?? 'none'));
         $input = json_decode(file_get_contents('php://input'), true);
         $action = isset($input['action']) ? $input['action'] : null;
         $user_id = isset($input['user_id']) ? $input['user_id'] : null;
@@ -1749,10 +1764,10 @@ try {
         $start_date = isset($input['start_date']) ? $input['start_date'] : null;
         $end_date = isset($input['end_date']) ? $input['end_date'] : null;
 
-        if (!$action || !is_numeric($user_id) || (int)$user_id <= 0) {
+        if (!$action || !is_numeric($user_id) || (int) $user_id <= 0) {
             throw new Exception("action and a valid user_id are required for POST requests.");
         }
-        $user_id = (int)$user_id;
+        $user_id = (int) $user_id;
 
         if (!recordExists($conn, 'UserAccounts', $user_id)) {
             throw new Exception("Invalid user_id: User does not exist.");
@@ -1769,10 +1784,10 @@ try {
 
         if ($action === 'generate_payslip') {
             $employeeId = isset($input['employeeId']) ? $input['employeeId'] : null;
-            if (!is_numeric($employeeId) || (int)$employeeId <= 0) {
+            if (!is_numeric($employeeId) || (int) $employeeId <= 0) {
                 throw new Exception("Invalid or missing employeeId: Must be a positive integer.");
             }
-            $employeeId = (int)$employeeId;
+            $employeeId = (int) $employeeId;
 
             if (!recordExists($conn, 'Employees', $employeeId)) {
                 throw new Exception("Employee ID $employeeId does not exist.");
@@ -1802,7 +1817,8 @@ try {
                 LEFT JOIN Positions p ON e.PositionID = p.PositionID
                 WHERE e.EmployeeID = ?
             ");
-            if (!$stmt) throw new Exception("Prepare failed for payslip data: " . $conn->error);
+            if (!$stmt)
+                throw new Exception("Prepare failed for payslip data: " . $conn->error);
             $stmt->bind_param("i", $employeeId);
             $stmt->execute();
             $result = $stmt->get_result();
@@ -1816,7 +1832,7 @@ try {
                 'BranchName' => $row['BranchName'],
                 'HourlyMinimumWage' => formatNumberWithDecimals($row['HourlyMinimumWage'] ?? 0),
                 'AllowancesData' => getAllowances($conn, $employeeId, $cache),
-                'ContributionsData' => getContributions($conn, $employeeId, $cache, $payroll_cut),
+                'ContributionsData' => getContributions($conn, $employeeId, $user_id, $cache, $payroll_cut, $start_date, $end_date),
                 'CashAdvancesData' => getCashAdvances($conn, $employeeId, $cache, $start_date, $end_date),
                 'OvertimeData' => $overtime,
                 'HolidayData' => $holidays,
@@ -1833,9 +1849,9 @@ try {
             $hourlyMinWage = $row['HourlyMinimumWage'];
             $periodBasicPay = $payroll['BasicPay']; // use payroll-calculated BasicPay
 
-            $sss = getSSSContribution($conn, $employeeId, $periodBasicPay);
+            $sss = getSSSContribution($conn, $periodBasicPay);
             $pagibig = getPagIbigContribution($conn, $employeeId, $periodBasicPay);
-            $philhealth = getPhilHealthContribution($conn, $employeeId, $periodBasicPay);
+            $philhealth = getPhilHealthContribution($conn, $employeeId, $start_date, $end_date);
 
             $stmt = $conn->prepare("INSERT INTO contributions (EmployeeID, BranchID, HourlyMinWage, ContributionType, Amount, UserId, PayrollCut, PeriodStart, PeriodEnd)
                                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1857,7 +1873,7 @@ try {
                 ] as [$type, $amount]
             ) {
                 $stmt->bind_param(
-                    "iisdsssss",
+                    "iiddissss",
                     $employeeId,
                     $branchId,
                     $hourlyMinWage,
@@ -1958,7 +1974,7 @@ try {
 
             $processedData = [];
             foreach ($employeeIds as $employeeId) {
-                $employeeId = (int)$employeeId;
+                $employeeId = (int) $employeeId;
                 if (!recordExists($conn, 'Employees', $employeeId)) {
                     error_log("Skipping invalid EmployeeID: $employeeId");
                     continue;
@@ -1977,7 +1993,8 @@ try {
                     LEFT JOIN Positions p ON e.PositionID = p.PositionID
                     WHERE e.EmployeeID = ?
                 ");
-                if (!$stmt) throw new Exception("Prepare failed for bulk payslip data: " . $conn->error);
+                if (!$stmt)
+                    throw new Exception("Prepare failed for bulk payslip data: " . $conn->error);
                 $stmt->bind_param("i", $employeeId);
                 $stmt->execute();
                 $result = $stmt->get_result();
@@ -1991,7 +2008,7 @@ try {
                     'BranchName' => $row['BranchName'],
                     'HourlyMinimumWage' => formatNumberWithDecimals($row['HourlyMinimumWage'] ?? 0),
                     'AllowancesData' => getAllowances($conn, $employeeId, $cache),
-                    'ContributionsData' => getContributions($conn, $employeeId, $cache, $payroll_cut),
+                    'ContributionsData' => getContributions($conn, $employeeId, $user_id, $cache, $payroll_cut, $start_date, $end_date),
                     'CashAdvancesData' => getCashAdvances($conn, $employeeId, $cache, $start_date, $end_date),
                     'OvertimeData' => $overtime,
                     'HolidayData' => $holidays,
@@ -2008,9 +2025,9 @@ try {
                 $hourlyMinWage = $row['HourlyMinimumWage'];
                 $periodBasicPay = $payroll['BasicPay']; // use payroll-calculated BasicPay
 
-                $sss = getSSSContribution($conn, $employeeId, $periodBasicPay);
+                $sss = getSSSContribution($conn, $periodBasicPay);
                 $pagibig = getPagIbigContribution($conn, $employeeId, $periodBasicPay);
-                $philhealth = getPhilHealthContribution($conn, $employeeId, $periodBasicPay);
+                $philhealth = getPhilHealthContribution($conn, $employeeId, $start_date, $end_date);
 
                 $stmt = $conn->prepare("INSERT INTO contributions 
                                             (EmployeeID, BranchID, HourlyMinWage, ContributionType, Amount, UserId, PayrollCut, PeriodStart, PeriodEnd)
@@ -2032,7 +2049,7 @@ try {
                     ] as [$type, $amount]
                 ) {
                     $stmt->bind_param(
-                        "iisdsssss",
+                        "iiddissss",
                         $employeeId,
                         $branchId,
                         $hourlyMinWage,
@@ -2123,33 +2140,33 @@ try {
                 "processedIds" => array_column($processedData, 'EmployeeID')
             ]);
         } elseif ($action === 'generate_report') {
-            $branch_id = isset($input['branch_id']) ? (int)$input['branch_id'] : null;
+            $branch_id = isset($input['branch_id']) ? (int) $input['branch_id'] : null;
 
             $sql = "
-                SELECT 
-                    e.EmployeeID,
-                    e.EmployeeName,
-                    b.BranchName,
-                    p.HourlyMinimumWage,
-                    COALESCE(
-                        SUM(can i
-                            CASE 
-                                WHEN a.TimeIn IS NOT NULL AND a.TimeOut IS NOT NULL
-                                THEN TIMESTAMPDIFF(MINUTE, a.TimeIn, a.TimeOut) / 60.0
-                                - CASE 
-                                    WHEN TIME(a.TimeOut) > TIME('12:00:00') THEN 1 
+                    SELECT 
+                        e.EmployeeID,
+                        e.EmployeeName,
+                        b.BranchName,
+                        p.HourlyMinimumWage,
+                        COALESCE(
+                            SUM(
+                                CASE 
+                                    WHEN a.TimeIn IS NOT NULL AND a.TimeOut IS NOT NULL
+                                    THEN TIMESTAMPDIFF(MINUTE, a.TimeIn, a.TimeOut) / 60.0
+                                    - CASE 
+                                        WHEN TIME(a.TimeOut) > TIME('12:00:00') THEN 1 
+                                        ELSE 0 
+                                    END
                                     ELSE 0 
                                 END
-                                ELSE 0 
-                            END
-                        ), 0
-                    ) AS HoursWorked
-                FROM Employees e
-                JOIN Branches b ON e.BranchID = b.BranchID
-                LEFT JOIN Positions p ON e.PositionID = p.PositionID
-                LEFT JOIN Attendance a ON e.EmployeeID = a.EmployeeID
-                WHERE 1=1
-            ";
+                            ), 0
+                        ) AS HoursWorked
+                    FROM Employees e
+                    JOIN Branches b ON e.BranchID = b.BranchID
+                    LEFT JOIN Positions p ON e.PositionID = p.PositionID
+                    LEFT JOIN Attendance a ON e.EmployeeID = a.EmployeeID
+                    WHERE 1=1
+                ";
             $params = [];
             $types = "";
 
@@ -2162,7 +2179,8 @@ try {
             $sql .= " GROUP BY e.EmployeeID, e.EmployeeName, b.BranchName, p.HourlyMinimumWage";
 
             $stmt = $conn->prepare($sql);
-            if (!$stmt) throw new Exception("Prepare failed for report query: " . $conn->error);
+            if (!$stmt)
+                throw new Exception("Prepare failed for report query: " . $conn->error);
             if (!empty($params)) {
                 $stmt->bind_param($types, ...$params);
             }
@@ -2189,6 +2207,212 @@ try {
                 "message" => "Payroll report generated successfully.",
                 "data" => $reportData
             ]);
+            
+        } elseif ($action === 'bulk_insert_contributions') {
+            // Validate inputs
+            if (!$start_date || !$end_date || !$payroll_cut) {
+                throw new Exception("start_date, end_date, and payroll_cut are required.");
+            }
+            if (!validateDate($start_date) || !validateDate($end_date)) {
+                throw new Exception("Invalid date format. Use YYYY-MM-DD.");
+            }
+            if (strtotime($end_date) < strtotime($start_date)) {
+                throw new Exception("End date cannot be before start date.");
+            }
+            if (!in_array($payroll_cut, ['first', 'second'])) {
+                throw new Exception("Invalid payroll_cut value. Must be 'first' or 'second'.");
+            }
+
+            $branch_id = $input['branch_id'] ?? null;
+
+            // Fetch employees
+            $sql = "SELECT e.EmployeeID, e.BranchID, p.HourlyMinimumWage
+            FROM Employees e
+            JOIN Positions p ON e.PositionID = p.PositionID
+            WHERE 1=1";
+            $params = [];
+            $types = "";
+            if ($branch_id !== null) {
+                $sql .= " AND e.BranchID = ?";
+                $params[] = $branch_id;
+                $types .= "i";
+            }
+
+            $stmt = $conn->prepare($sql);
+            if (!$stmt) {
+                throw new Exception("Prepare failed for employee query: " . $conn->error);
+            }
+            if (!empty($params)) {
+                $stmt->bind_param($types, ...$params);
+            }
+            $stmt->execute();
+            $employees = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+            $stmt->close();
+
+            if (empty($employees)) {
+                echo json_encode([
+                    "success" => true,
+                    "inserted_count" => 0,
+                    "message" => "No employees found for the specified criteria."
+                ]);
+                exit;
+            }
+
+            $inserted_count = 0;
+            $failed_employees = [];
+            $conn->begin_transaction();
+            try {
+                // Check existing contributions for all employees in one query
+                $employee_ids = array_column($employees, 'EmployeeID');
+                $placeholders = implode(',', array_fill(0, count($employee_ids), '?'));
+                $checkStmt = $conn->prepare("
+                        SELECT EmployeeID, ContributionType 
+                        FROM Contributions 
+                        WHERE EmployeeID IN ($placeholders) 
+                        AND PayrollCut = ? 
+                        AND PeriodStart = ? 
+                        AND PeriodEnd = ?
+                        ");
+                $checkParams = array_merge($employee_ids, [$payroll_cut, $start_date, $end_date]);
+                $checkTypes = str_repeat('i', count($employee_ids)) . 'sss';
+                $checkStmt->bind_param($checkTypes, ...$checkParams);
+                $checkStmt->execute();
+                $existing = $checkStmt->get_result()->fetch_all(MYSQLI_ASSOC);
+                $checkStmt->close();
+
+                // Build a map of existing contributions
+                $existing_map = [];
+                foreach ($existing as $row) {
+                    $existing_map[$row['EmployeeID']][$row['ContributionType']] = true;
+                }
+
+                // Prepare the insert statement
+                $insertStmt = $conn->prepare("
+                        INSERT INTO Contributions 
+                        (EmployeeID, BranchID, HourlyMinWage, ContributionType, Amount, UserId, PayrollCut, PeriodStart, PeriodEnd, CreatedAt)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+                        ON DUPLICATE KEY UPDATE 
+                            BranchID = VALUES(BranchID),
+                            HourlyMinWage = VALUES(HourlyMinWage),
+                            Amount = VALUES(Amount),
+                            UserId = VALUES(UserId),
+                            CreatedAt = NOW()
+                ");
+
+                if (!$insertStmt) {
+                    throw new Exception("Prepare failed for contributions insert: " . $conn->error);
+                }
+
+                foreach ($employees as $emp) {
+                    $employeeId = $emp['EmployeeID'];
+                    $branchId = $emp['BranchID'];
+                    $hourlyMinWage = floatval($emp['HourlyMinimumWage']);
+
+                    // Skip if all contributions already exist for this employee
+                    $existing_types = $existing_map[$employeeId] ?? [];
+                    if (isset($existing_types['SSS']) && isset($existing_types['PhilHealth']) && isset($existing_types['Pag-IBIG'])) {
+                        error_log("Contributions already exist for EmployeeID $employeeId, period $start_date to $end_date, cut $payroll_cut");
+                        continue;
+                    }
+
+                    // Calculate contributions
+                    $periodBasicPay = calculatePeriodBasicPay($conn, $employeeId, $start_date, $end_date, $hourlyMinWage);
+                    $contribs = [
+                        ['type' => 'SSS', 'amount' => getSSSContribution($conn, $periodBasicPay)],
+                        ['type' => 'PhilHealth', 'amount' => getPhilHealthContribution($conn, $employeeId, $start_date, $end_date)],
+                        ['type' => 'Pag-IBIG', 'amount' => getPagIbigContribution($conn, $employeeId, $periodBasicPay)]
+                    ];
+
+                    if ($payroll_cut === 'second') {
+                        $loanStmt = $conn->prepare("SELECT LoanID, LoanKey, LoanType, Amount FROM Loans WHERE EmployeeID = ?");
+                        if (!$loanStmt) {
+                            error_log("Prepare failed for loans query for EmployeeID $employeeId: " . $conn->error);
+                            $failed_employees[] = $employeeId;
+                            continue;
+                        }
+                        $loanStmt->bind_param("i", $employeeId);
+                        $loanStmt->execute();
+                        $loans = $loanStmt->get_result()->fetch_all(MYSQLI_ASSOC);
+                        $loanStmt->close();
+
+                        foreach ($loans as $loan) {
+                            $loan_type = $conn->real_escape_string($loan['LoanKey'] . ' ' . $loan['LoanType']);
+                            if (!isset($existing_types[$loan_type])) {
+                                $contribs[] = [
+                                    'type' => $loan_type,
+                                    'amount' => floatval($loan['Amount'])
+                                ];
+                            }
+                        }
+                    }
+
+                    // Insert contributions
+                    foreach ($contribs as $contrib) {
+                        $type = $conn->real_escape_string($contrib['type']);
+                        if (isset($existing_types[$type])) {
+                            continue; // Skip if this contribution type already exists
+                        }
+                        $amount = floatval($contrib['amount']);
+                        $insertStmt->bind_param(
+                            "iiddissss",
+                            $employeeId,
+                            $branchId,
+                            $hourlyMinWage,
+                            $type,
+                            $amount,
+                            $user_id,
+                            $payroll_cut,
+                            $start_date,
+                            $end_date
+                        );
+                        if (!$insertStmt->execute()) {
+                            error_log("Insert failed for EmployeeID $employeeId, type $type: " . $insertStmt->error);
+                            $failed_employees[] = $employeeId;
+                        } else {
+                            $inserted_count++;
+                            // Update cache
+                            $cacheKey = "contributions_{$employeeId}_{$payroll_cut}_{$start_date}_{$end_date}";
+                            $cache['contributions'][$cacheKey][] = [
+                                'ID' => $type . '_' . $employeeId,
+                                'ContributionType' => $type,
+                                'Amount' => formatNumber($amount),
+                            ];
+                        }
+                    }
+                }
+                $insertStmt->close();
+                $conn->commit();
+
+                // Log the activity
+                $description = "Bulk inserted $inserted_count contributions for period $start_date to $end_date ($payroll_cut)";
+                if (!empty($failed_employees)) {
+                    $description .= ". Failed for EmployeeIDs: " . implode(', ', array_unique($failed_employees));
+                }
+                logUserActivity($conn, $user_id, 'BULK_INSERT_DATA', 'Contributions', null, $description);
+
+                // Fetch inserted contributions for response
+                $response_data = [];
+                foreach ($employees as $emp) {
+                    $employeeId = $emp['EmployeeID'];
+                    $contributions = getContributions($conn, $employeeId, $user_id, $cache, $payroll_cut, $start_date, $end_date);
+                    $response_data[] = [
+                        'EmployeeID' => $employeeId,
+                        'ContributionsData' => $contributions
+                    ];
+                }
+
+                echo json_encode([
+                    "success" => true,
+                    "inserted_count" => $inserted_count,
+                    "message" => "Contributions inserted successfully.",
+                    "failed_employees" => array_unique($failed_employees),
+                    "data" => $response_data
+                ]);
+            } catch (Exception $e) {
+                $conn->rollback();
+                error_log("Bulk insert contributions failed: " . $e->getMessage() . " at line " . $e->getLine());
+                throw new Exception("Bulk insertion failed: " . $e->getMessage());
+            }
         } else {
             throw new Exception("Invalid action specified.");
         }

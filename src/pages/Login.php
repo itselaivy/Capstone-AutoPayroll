@@ -15,7 +15,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
     $password = trim($data['password']);
 
     if (!empty($username) && !empty($password)) {
-        $sql = "SELECT UserID, Username, Role, Password FROM useraccounts WHERE Username = ?";
+        $sql = "SELECT UserID, Username, Role, Password FROM useraccounts WHERE BINARY Username = ?";
         $stmt = $conn->prepare($sql);
 
         if ($stmt) {
@@ -28,7 +28,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
                 $stored_password = $row['Password'];
                 $role = $row['Role'];
                 $userID = $row['UserID'];
-                $loggedUsername = $row['Username']; // Use this for consistency
+                $loggedUsername = ($row['Username'] === $username); // Use this for consistency
 
                 if (password_verify($password, $stored_password)) {
                     $_SESSION['loggedin'] = true;
@@ -64,7 +64,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
                     $error = "Invalid username or password.";
                 }
             } else {
-                $error = "Username does not exist.";
+                $error = "Username is incorrect or does not exist.";
             }
 
             $stmt->close();
@@ -84,4 +84,3 @@ echo json_encode([
 ]);
 
 $conn->close();
-?>

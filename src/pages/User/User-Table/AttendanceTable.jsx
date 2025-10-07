@@ -1,14 +1,16 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Space, Table, Tag, Button, Input, Modal, Form, message, DatePicker, TimePicker, Select, Upload, Typography, Pagination, Tooltip, ConfigProvider, Row, Col, Card } from 'antd';
+import { Space, Table, Tag, Button, Input, Modal, Form, message, DatePicker, TimePicker, Select, Upload, Typography, Pagination, Tooltip, ConfigProvider, Row, Col, Card, Tabs } from 'antd';
 import { EyeOutlined, EditOutlined, DeleteOutlined, PlusOutlined, SearchOutlined, UploadOutlined, SolutionOutlined, FileTextOutlined } from '@ant-design/icons';
 import moment from 'moment';
 import Papa from 'papaparse';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { render } from '@react-pdf/renderer';
 
 const { Column } = Table;
 const { Option } = Select;
 const { Title, Text } = Typography;
+const { TabPane } = Tabs;
 const DATE_FORMAT = 'MM/DD/YYYY';
 
 const AttendanceTable = () => {
@@ -170,6 +172,7 @@ const AttendanceTable = () => {
         setAllAttendance(response.data.map(attendance => ({
           employeeId: attendance.EmployeeID,
           status: attendance.TimeInStatus,
+          timeIn: attendance.TimeIn,
           timeOut: attendance.TimeOut,
           date: attendance.Date
         })));
@@ -316,12 +319,28 @@ const AttendanceTable = () => {
         moment(att.date, 'YYYY-MM-DD').isBetween(startDateStr, endDateStr, null, '[]')
       );
 
+      const startMoment = moment(startDateStr);
+      const endMoment = moment(endDateStr);
+      let totalDays = 0;
+      let totalWorkDays = 0;  // Exclude weekends for realism
+      for (let d = startMoment.clone(); !d.isAfter(endMoment); d.add(1, 'day')) {
+        totalDays++;
+        if (d.day() !== 0 && d.day() !== 6) {  // Mon-Fri
+          totalWorkDays++;
+        }
+      }
+
+      const presentDays = filteredAttendance.filter(att => att.status === 'On-Time' || att.status === 'Late').length;
+      const leaveDays = filteredAttendance.filter(att => att.status === 'Leave').length;  // 0 unless you add leaves
+      const absences = totalWorkDays - presentDays - leaveDays;
+
       const summary = {
-        totalAttendance: filteredAttendance.filter(att => att.status === 'On-Time' || att.status === 'Late').length,
+        totalAttendance: presentDays,  // Present only
+        totalDays, totalWorkDays,     // Add for context
         onTime: filteredAttendance.filter(att => att.status === 'On-Time').length,
         late: filteredAttendance.filter(att => att.status === 'Late').length,
-        absences: filteredAttendance.filter(att => att.status === 'Absent').length,
-        leave: filteredAttendance.filter(att => att.status === 'Leave').length
+        absences,
+        leave: leaveDays
       };
 
       setSummaryData({
@@ -329,7 +348,8 @@ const AttendanceTable = () => {
         branchName: branch ? branch.BranchName : 'No Branch Assigned',
         startDate: startDate.format(DATE_FORMAT),
         endDate: endDate.format(DATE_FORMAT),
-        summary
+        summary,
+        filteredAttendance
       });
       setIsSummaryModalOpen(true);
       setIsModalOpen(false);
@@ -508,6 +528,8 @@ const AttendanceTable = () => {
     // Debug: Log summaryData to inspect branchName
     console.log('summaryData in AttendanceSummaryModal:', summaryData);
 
+    const filteredAttendance = summaryData.filteredAttendance || [];
+
     const exportAttendanceSummaryPDF = () => {
       const doc = new jsPDF();
       console.log('jsPDF instance:', doc);
@@ -588,7 +610,83 @@ const AttendanceTable = () => {
 
     const columns = [
       { title: 'Description', dataIndex: 'description', key: 'description' },
-      { title: 'Value', dataIndex: 'value', key: 'value' },
+      { title: 'Value', dataIndex: 'value', key: 'value', render: (text, record) => <span style={{ fontWeight: record.key === 'employeeName' ? 'bold' : 'normal' }}>{text}</span> },
+    ];
+
+    const summaryTableData = [
+      { key: 'employeeName', description: 'Employee Name', value: summaryData.employeeName || 'N/A' },
+      { key: 'branchName', description: 'Branch', value: summaryData.branchName || 'No Branch Assigned' },
+      { key: 'dateRange', description: 'Date Range', value: `${summaryData.startDate || 'N/A'} to ${summaryData.endDate || 'N/A'}` },
+      { key: 'totalAttendance', description: 'Total Attendance', value: summaryData.summary?.totalAttendance || 0 },
+      { key: 'onTime', description: 'On-Time', value: summaryData.summary?.onTime || 0 },
+      { key: 'late', description: 'Late', value: summaryData.summary?.late || 0 },
+      { key: 'absences', description: 'Absences', value: summaryData.summary?.absences || 0 },
+      { key: 'leave', description: 'Leave', value: summaryData.summary?.leave || 0 },
+    ];
+
+    const summaryColumns = [
+      { key: 'description', title: 'Description', dataIndex: 'description' },
+      { key: 'value', title: 'Value', dataIndex: 'value' },
+    ];
+
+    const onTimeData = filteredAttendance
+      .filter(att => att.status === 'On-Time')
+      .map(att => ({  // Ensure all fields are present
+        key: att.date,
+        date: moment(att.date).format(DATE_FORMAT),
+        timeIn: att.timeIn || 'N/A',  // Ensure timeIn is in allAttendance mapping (add if missing)
+        timeOut: att.timeOut || 'N/A',
+        remarks: 'On-Time'
+      })) || [];
+
+    const lateData = filteredAttendance
+      .filter(att => att.status === 'Late')
+      .map(att => ({
+        key: att.date,
+        date: moment(att.date).format(DATE_FORMAT),
+        timeIn: att.timeIn || 'N/A',
+        timeOut: att.timeOut || 'N/A',
+        remarks: 'Late'
+      })) || [];
+
+    const leaveData = filteredAttendance
+      .filter(att => att.status === 'Leave')
+      .map(att => ({
+        key: att.date,
+        date: moment(att.date).format(DATE_FORMAT),
+        timeIn: 'N/A',
+        timeOut: 'N/A',
+        remarks: 'Leave'
+      })) || [];
+
+
+    const absenceData = [];
+    if (summaryData.startDate && summaryData.endDate) {
+      const startMoment = moment(summaryData.startDate, DATE_FORMAT);
+      const endMoment = moment(summaryData.endDate, DATE_FORMAT);
+      const presentDates = new Set(filteredAttendance.map(att => moment(att.date).format('YYYY-MM-DD')));  // Quick lookup for present days
+
+      let current = startMoment.clone();
+      while (!current.isAfter(endMoment, 'day')) {
+        const dayOfWeek = current.day();  // 0=Sun, 6=Sat
+        const dateStr = current.format('YYYY-MM-DD');
+        // Only count Mon-Fri (workdays); skip weekends
+        if (dayOfWeek !== 0 && dayOfWeek !== 6 && !presentDates.has(dateStr)) {
+          absenceData.push({
+            key: dateStr,
+            date: current.format(DATE_FORMAT),
+            remarks: 'Absent'  // Or 'AWOL' if preferred
+          });
+        }
+        current.add(1, 'day');
+      }
+    }
+
+    const detailColumns = [
+      { key: 'date', title: 'Date', dataIndex: 'date' },
+      { key: 'timeIn', title: 'Time In', dataIndex: 'timeIn', render: text => text || '-' },  // Hide for absences/leaves
+      { key: 'timeOut', title: 'Time Out', dataIndex: 'timeOut', render: text => text || '-' },
+      { key: 'remarks', title: 'Remarks', dataIndex: 'remarks' }
     ];
 
     return (
@@ -599,7 +697,7 @@ const AttendanceTable = () => {
         onCancel={onClose}
         okText="Close"
         cancelText="Cancel"
-        width={600}
+        width={800}
         style={{ fontFamily: 'Poppins, sans-serif' }}
         footer={[
           <Button
@@ -622,22 +720,25 @@ const AttendanceTable = () => {
           </Button>,
         ]}
       >
-        <div style={{ padding: '20px', maxHeight: '60vh', overflowY: 'auto' }}>
-          <Row gutter={[16, 16]}>
-            <Col xs={24}>
+        <div style={{ padding: '8px', maxHeight: '55vh', overflowY: 'auto' }}>
+          <Tabs defaultActiveKey="overview" type="card">
+            <TabPane tab="Overview" key="overview">
               <Card
-                bordered={false}
+                variant={false}
                 style={{
                   boxShadow: '0 2px 8px rgba(0, 0, 0, 0.1)',
                   borderRadius: '8px',
                 }}
               >
-                <Title level={4} style={{ marginBottom: '16px', fontFamily: 'Poppins, sans-serif' }}>
-                  Attendance Summary for {summaryData.employeeName || 'N/A'}
-                </Title>
+                {/* <Title level={5} style={{ marginBottom: '16px', fontFamily: 'Poppins, sans-serif', marginTop: '-4px' }}>
+                  Attendance Summary for
+                </Title> */}
+                {/* <Text strong style={{ fontSize: '16px', fontFamily: 'Poppins, sans-serif' }}>
+                  {summaryData.employeeName || 'N/A'}
+                </Text> */}
                 <Table
-                  columns={columns}
-                  dataSource={tableData}
+                  columns={summaryColumns}
+                  dataSource={summaryTableData}
                   pagination={false}
                   size="small"
                   bordered
@@ -645,8 +746,112 @@ const AttendanceTable = () => {
                   rowClassName={() => 'ant-table-row-custom'}
                 />
               </Card>
-            </Col>
-          </Row>
+            </TabPane>
+
+            <TabPane tab="On-Time Days" key="onTime">
+              <Card
+                variant={false}
+                style={{
+                  boxShadow: '0 2px 8px rgba(0, 0, 0, 0.1)',
+                  borderRadius: '8px',
+                }}
+              >
+                {/* <Title level={5} style={{ marginBottom: '16px', fontFamily: 'Poppins, sans-serif', marginTop: '-4px' }}>
+                  Attendance Summary for
+                </Title> */}
+                {/* <Text strong style={{ fontSize: '16px', fontFamily: 'Poppins, sans-serif' }}>
+                  {summaryData.employeeName || 'N/A'}
+                </Text> */}
+                <Table
+                  columns={detailColumns}
+                  dataSource={onTimeData}
+                  pagination={false}
+                  size="small"
+                  bordered
+                  style={{ fontFamily: 'Poppins, sans-serif' }}
+                  rowClassName={() => 'ant-table-row-custom'}
+                />
+              </Card>
+            </TabPane>
+
+            <TabPane tab="Late" key="late">
+              <Card
+                variant={false}
+                style={{
+                  boxShadow: '0 2px 8px rgba(0, 0, 0, 0.1)',
+                  borderRadius: '8px',
+                }}
+              >
+                {/* <Title level={5} style={{ marginBottom: '16px', fontFamily: 'Poppins, sans-serif', marginTop: '-4px' }}>
+                  Attendance Summary for
+                </Title> */}
+                {/* <Text strong style={{ fontSize: '16px', fontFamily: 'Poppins, sans-serif' }}>
+                  {summaryData.employeeName || 'N/A'}
+                </Text> */}
+                <Table
+                  columns={detailColumns}
+                  dataSource={lateData}
+                  pagination={false}
+                  size="small"
+                  bordered
+                  style={{ fontFamily: 'Poppins, sans-serif' }}
+                  rowClassName={() => 'ant-table-row-custom'}
+                />
+              </Card>
+            </TabPane>
+
+            <TabPane tab="Absences" key="absences">
+              <Card
+                variant={false}
+                style={{
+                  boxShadow: '0 2px 8px rgba(0, 0, 0, 0.1)',
+                  borderRadius: '8px',
+                }}
+              >
+                {/* <Title level={5} style={{ marginBottom: '16px', fontFamily: 'Poppins, sans-serif', marginTop: '-4px' }}>
+                  Attendance Summary for
+                </Title> */}
+                {/* <Text strong style={{ fontSize: '16px', fontFamily: 'Poppins, sans-serif' }}>
+                  {summaryData.employeeName || 'N/A'}
+                </Text> */}
+                <Table
+                  columns={detailColumns}
+                  dataSource={absenceData}
+                  pagination={false}
+                  size="small"
+                  bordered
+                  style={{ fontFamily: 'Poppins, sans-serif' }}
+                  rowClassName={() => 'ant-table-row-custom'}
+                />
+              </Card>
+            </TabPane>
+
+            <TabPane tab="Leave" key="leave">
+              <Card
+                variant={false}
+                style={{
+                  boxShadow: '0 2px 8px rgba(0, 0, 0, 0.1)',
+                  borderRadius: '8px',
+                }}
+              >
+                {/* <Title level={5} style={{ marginBottom: '16px', fontFamily: 'Poppins, sans-serif', marginTop: '-4px' }}>
+                  Attendance Summary for
+                </Title> */}
+                {/* <Text strong style={{ fontSize: '16px', fontFamily: 'Poppins, sans-serif' }}>
+                  {summaryData.employeeName || 'N/A'}
+                </Text> */}
+                <Table
+                  columns={detailColumns}
+                  dataSource={leaveData}
+                  pagination={false}
+                  size="small"
+                  bordered
+                  style={{ fontFamily: 'Poppins, sans-serif' }}
+                  rowClassName={() => 'ant-table-row-custom'}
+                />
+              </Card>
+            </TabPane>
+          </Tabs>
         </div>
       </Modal>
     );

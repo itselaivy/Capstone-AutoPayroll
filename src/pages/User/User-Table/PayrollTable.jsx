@@ -104,6 +104,8 @@ const PayrollTable = () => {
   const [payrollDates, setPayrollDates] = useState({ startDate: null, endDate: null });
   const [payrollCut, setPayrollCut] = useState(null);
   const [payslipLoading, setPayslipLoading] = useState(false);
+  const [isPeriodLoading, setIsPeriodLoading] = useState(false);  // For bulk insert spinner
+  const [isTableLoading, setIsTableLoading] = useState(false);
   const [isPayslipModalVisible, setIsPayslipModalVisible] = useState(false);
   const [payslipData, setPayslipData] = useState(null);
   const [selectedEmployee, setSelectedEmployee] = useState(null);
@@ -248,6 +250,7 @@ const PayrollTable = () => {
   };
 
   const fetchData = useCallback(async () => {
+    setIsTableLoading(true);
     try {
       if (!userId || !role) {
         message.error('Please log in to view payroll records');
@@ -299,7 +302,6 @@ const PayrollTable = () => {
           key: contribution.ID ? `contribution-${contribution.ID}` : `contribution-${employee.EmployeeID}-${index}`,
           type: contribution.ContributionType,
           amount: parseFloat(contribution.Amount).toFixed(2),
-          balance: parseFloat(contribution.Balance || '0').toFixed(2),
         })),
         lateMinutes: parseInt(employee.LateMinutes, 10) || 0,
         undertimeMinutes: parseInt(employee.UndertimeMinutes, 10) || 0,
@@ -322,6 +324,120 @@ const PayrollTable = () => {
       }
     }
   }, [userId, role, currentPage, pageSize, selectedBranch, searchText, payrollDates, payrollCut]);
+
+  const insertContributionsForPeriod = async (startDate, endDate, payrollCut) => {
+  if (!startDate || !endDate || !payrollCut) {
+    console.warn('Missing dates/cutoff for bulk contribution insertion');
+    message.error('Please provide start date, end date, and payroll cut');
+    return null;
+  }
+  setFilteredData([]);
+
+  try {
+    setIsPeriodLoading(true);
+
+    const startDateBackend = dayjs(startDate, 'MM/DD/YYYY').format('YYYY-MM-DD');
+    const endDateBackend = dayjs(endDate, 'MM/DD/YYYY').format('YYYY-MM-DD');
+
+    const payload = {
+      action: "bulk_insert_contributions",
+      role: role,
+      user_id: parseInt(userId),
+      start_date: startDateBackend,
+      end_date: endDateBackend,
+      payroll_cut: payrollCut,
+      branch_id: selectedBranch === 'all' ? null : parseInt(selectedBranch),
+    };
+
+    console.log('Sending bulk insert payload:', payload); // Debug payload
+
+    // Add timeout to fetch request
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout
+
+    const response = await fetch(`${API_BASE_URL}/fetch_payroll.php`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeoutId);
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.error('Bulk insert response error:', response.status, errorText);
+      throw new Error(`Bulk insertion failed: HTTP ${response.status} - ${errorText}`);
+    }
+
+    const contentType = response.headers.get('Content-Type');
+    if (!contentType || !contentType.includes('application/json')) {
+      const errorText = await response.text();
+      console.error('Invalid response content-type:', contentType, errorText);
+      throw new Error('Server returned an invalid response');
+    }
+
+    const data = await response.json();
+    console.log('Bulk insert response:', data); // Debug response
+
+    if (!data.success) {
+      throw new Error(data.error || 'Failed to bulk insert contributions');
+    }
+
+    let messageText = `Bulk inserted ${data.inserted_count || 0} contributions for ${startDate}–${endDate} (${payrollCut})`;
+    if (data.failed_employees && data.failed_employees.length > 0) {
+      messageText += `. Failed for EmployeeIDs: ${data.failed_employees.join(', ')}`;
+      message.warning(messageText); // Use warning for partial failures
+    } else {
+      message.success(messageText);
+    }
+
+    if (data.data && Array.isArray(data.data)) {
+      const newFilteredData = data.data.map(employee => ({
+        key: employee.EmployeeID,
+        employeeId: employee.EmployeeID,
+        employeeName: employee.EmployeeName || 'Unknown',
+        branchId: employee.BranchID,
+        branchName: employee.BranchName || 'Unknown',
+        hourlyMinimumWage: parseFloat(employee.HourlyMinimumWage || 0).toFixed(3),
+        allowances: employee.AllowancesData ? employee.AllowancesData.map((allowance, index) => ({
+          AllowanceID: allowance.AllowanceID || `allowance-${index}`,
+          description: allowance.Description,
+          amount: parseFloat(allowance.Amount || 0).toFixed(2)
+        })) : [],
+        contributions: employee.ContributionsData.map((contribution, index) => ({
+          contributionId: contribution.ID || `contribution-${employee.EmployeeID}-${index}`,
+          key: contribution.ID ? `contribution-${contribution.ID}` : `contribution-${employee.EmployeeID}-${index}`,
+          type: contribution.ContributionType,
+          amount: parseFloat(contribution.Amount).toFixed(2),
+        })),
+        lateMinutes: parseInt(employee.LateMinutes, 10) || 0,
+        undertimeMinutes: parseInt(employee.UndertimeMinutes, 10) || 0,
+        hoursWorked: parseFloat(employee.HoursWorked || 0).toFixed(2)
+      }));
+      setFilteredData(newFilteredData);
+      setOriginalData(newFilteredData);
+      setPaginationTotal(data.total || newFilteredData.length);
+      setFilteredPaginationTotal(data.total || newFilteredData.length);
+    }
+
+    await logActivity({
+      user_id: parseInt(userId),
+      activity_type: 'BULK_INSERT_DATA',
+      affected_table: 'Contributions',
+      affected_record_id: null,
+      activity_description: `Bulk inserted ${data.inserted_count || 0} contributions for payroll period ${startDate}–${endDate} (${payrollCut})`,
+    });
+
+    return data;
+  } catch (err) {
+    console.error('Bulk insertion error:', err);
+    message.error(`Bulk insertion failed: ${err.message}`);
+    return null;
+  } finally {
+    setIsPeriodLoading(false); // Fix: Reset the correct spinner state
+  }
+};
 
   const debouncedFetchData = useCallback(debounce(fetchData, 100), [fetchData]);
 
@@ -1514,43 +1630,34 @@ const PayrollTable = () => {
   const handleModalOk = async () => {
     try {
       const values = await form.validateFields();
-      const startDate = values.payrollStartDate.format('MM/DD/YYYY');
-      const endDate = values.payrollEndDate.format('MM/DD/YYYY');
+      const lastPayrollDate = values.lastPayrollDate
+        ? dayjs(values.lastPayrollDate).format('MM/DD/YYYY')
+        : null;
+      const cutOff = values.cutOff;
+
+      if (!lastPayrollDate || !cutOff) {
+        message.error('Please select both Last Payroll Date and Cut Off');
+        return;
+      }
+
+      const periods = generatePayrollPeriods(lastPayrollDate);
+      if (periods.length === 0) {
+        message.error('Failed to generate payroll period');
+        return;
+      }
+
+      const { startDate, endDate } = periods[0];
+      const payrollCutValue = cutOff === 'First Cut' ? 'first' : 'second';
+
+      // Validate period
       const startDateObj = dayjs(startDate, 'MM/DD/YYYY');
       const endDateObj = dayjs(endDate, 'MM/DD/YYYY');
-
       if (endDateObj.isBefore(startDateObj)) {
         message.warning('End date cannot be before start date');
         return;
       }
-
       if (startDateObj.isAfter(dayjs()) || endDateObj.isAfter(dayjs())) {
         message.warning('Payroll dates cannot be in the future');
-        return;
-      }
-
-      const payrollPeriods = generatePayrollPeriods('2025-04-28', 20, 20);
-
-      const selectedPeriod = payrollPeriods.find((period) => {
-        const periodStart = dayjs(period.startDate, 'MM/DD/YYYY');
-        const periodEnd = dayjs(period.endDate, 'MM/DD/YYYY');
-        return (
-          startDateObj.isSame(periodStart, 'day') &&
-          endDateObj.isSame(periodEnd, 'day')
-        );
-      });
-
-      if (!selectedPeriod) {
-        const closestPeriod = payrollPeriods.reduce((closest, period) => {
-          const periodStart = dayjs(period.startDate, 'MM/DD/YYYY');
-          const diff = Math.abs(startDateObj.diff(periodStart, 'day'));
-          return diff < closest.diff ? { period, diff } : closest;
-        }, { period: null, diff: Infinity }).period;
-
-        message.warning(
-          `Selected date range (${startDate}–${endDate}) does not align with the company payroll period. ` +
-          `Please choose a valid range, e.g., ${closestPeriod.startDate}–${closestPeriod.endDate}).`
-        );
         return;
       }
 
@@ -1559,7 +1666,7 @@ const PayrollTable = () => {
       if (totalDays !== 13 || workingDays !== 12) {
         message.warning(
           `The selected payroll period has ${totalDays} days and ${workingDays} working days. ` +
-          `It must span exactly 13 days (Monday–Saturday, exceptional Sunday) with 12 working days (Monday–Saturday).`
+          `It must span exactly 13 days with 12 working days.`
         );
         return;
       }
@@ -1570,14 +1677,29 @@ const PayrollTable = () => {
         return;
       }
 
-      const payrollCut = selectedPeriod && selectedPeriod.cut === '1st Cut' ? 'first' : 'second';
+      // Set payroll dates and cut
       setPayrollDates({ startDate, endDate });
-      setPayrollCut(payrollCut);
+      setPayrollCut(payrollCutValue);
+
+      // Perform bulk insertion and wait for response
+      const insertResult = await insertContributionsForPeriod(startDate, endDate, payrollCutValue);
+      if (!insertResult) {
+        // If insertion failed, don't close modal to allow retry
+        return;
+      }
+
+      // Fetch data to refresh table (no debounce to ensure immediate update)
+      await fetchData();
+
+      // Close modal and reset
       setIsModalVisible(false);
       form.resetFields();
-      message.success(`Payroll date range set successfully (${selectedPeriod.cut})`);
+      setPayrollPeriodText('');
+
+      message.success(`Payroll period set: ${startDate} to ${endDate}, Cut Off: ${cutOff}. Contributions inserted.`);
     } catch (err) {
-      message.warning('Selected payroll date range does not align with the company payroll period.');
+      console.error('Set period error:', err);
+      message.error('Failed to set payroll period: ' + (err.message || 'Unknown error'));
     }
   };
 
@@ -1837,6 +1959,7 @@ const PayrollTable = () => {
       )}
 
       {payrollDates.startDate && payrollDates.endDate && (
+        <Spin spinning={isTableLoading}>
         <Table
           dataSource={filteredData}
           bordered
@@ -1887,6 +2010,7 @@ const PayrollTable = () => {
             key="contributions"
             render={(contributions, record) => (
               <Space wrap>
+                {contributions.length === 0 && <Tag color="red">Missing Contributions</Tag>}
                 {contributions.map((contribution, index) => (
                   <Tag
                     key={contribution.contributionId ? `contribution-${contribution.contributionId}` : `contribution-${record.employeeId}-${index}`}
@@ -1928,6 +2052,7 @@ const PayrollTable = () => {
             )}
           />
         </Table>
+        </Spin>
       )}
 
       {payrollDates.startDate && payrollDates.endDate && (
@@ -1949,48 +2074,58 @@ const PayrollTable = () => {
       <Modal
         title="Set Payroll Date"
         open={isModalVisible}
-        onOk={() => {
-          form
-            .validateFields()
-            .then((values) => {
-              const lastPayrollDate = values.lastPayrollDate
-                ? dayjs(values.lastPayrollDate).format('MM/DD/YYYY')
-                : null;
-              const cutOff = values.cutOff;
+        onOk={async () => {  // CHANGE: Make async to await bulk insert
+          try {
+            // Your existing validation
+            const values = await form.validateFields();
+            const lastPayrollDate = values.lastPayrollDate
+              ? dayjs(values.lastPayrollDate).format('MM/DD/YYYY')
+              : null;
+            const cutOff = values.cutOff;
 
-              if (!lastPayrollDate || !cutOff) {
-                message.error('Please select both Last Payroll Date and Cut Off');
-                return;
-              }
+            if (!lastPayrollDate || !cutOff) {
+              message.error('Please select both Last Payroll Date and Cut Off');
+              return;
+            }
 
-              const periods = generatePayrollPeriods(lastPayrollDate);
-              if (periods.length === 0) {
-                message.error('Failed to generate payroll period');
-                return;
-              }
+            const periods = generatePayrollPeriods(lastPayrollDate);  // Your existing period gen
+            if (periods.length === 0) {
+              message.error('Failed to generate payroll period');
+              return;
+            }
 
-              const { startDate, endDate } = periods[0];
-              setPayrollDates({ startDate, endDate });
-              setPayrollCut(cutOff === 'First Cut' ? 'first' : 'second');
-              setIsModalVisible(false);
-              form.resetFields();
+            const { startDate, endDate } = periods[0];  // Extract from generated periods
+            const payrollCutValue = cutOff === 'First Cut' ? 'first' : 'second';  // Map to backend
 
-              message.success(
-                `Payroll period set: ${startDate} to ${endDate}, Cut Off: ${cutOff}`
-              );
-              fetchData(); // Refresh data with new payroll period
-            })
-            .catch((info) => {
-              message.error('Please fill in all required fields');
-            });
+            // Set state (your existing)
+            setPayrollDates({ startDate, endDate });
+            setPayrollCut(payrollCutValue);
+
+            // NEW: Await bulk insertion (happens here, post-confirmation)
+            await insertContributionsForPeriod(startDate, endDate, payrollCutValue);
+
+            // Your existing: Fetch now has data
+            fetchData();
+
+            // Close & reset (your existing)
+            setIsModalVisible(false);
+            form.resetFields();
+            setPayrollPeriodText('');  // Clear preview text
+
+            // Enhanced success msg
+            message.success(`Payroll period set: ${startDate} to ${endDate}, Cut Off: ${cutOff}. Contributions inserted & data refreshed.`);
+          } catch (err) {
+            console.error('Set period error:', err);  // Logs full error
+            message.error('Failed to set period: ' + (err.message || 'Unknown error'));  // User-friendly
+          }
         }}
         onCancel={() => {
           setIsModalVisible(false);
           form.resetFields();
-          setPayrollPeriodText(""); // clear text
+          setPayrollPeriodText(""); // Your existing
         }}
         afterClose={() => {
-          setPayrollPeriodText("");
+          setPayrollPeriodText("");  // Your existing
         }}
         okText="Set Period"
         cancelText="Cancel"
